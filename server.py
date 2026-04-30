@@ -107,11 +107,38 @@ class ClientSession:
         self.created_poll_id: str | None = None
         self.joined_poll_id: str | None = None
         self.voted_poll_ids: set[str] = set()
+        self.pending_sends: set[asyncio.Task[None]] = set()
 
     async def send_raw(self, data: bytes) -> None:
         async with self.write_lock:
             self.writer.write(data)
             await self.writer.drain()
+
+
+def _schedule_reliable_send(session: ClientSession, msg: dict[str, Any]) -> asyncio.Task[None]:
+    # Fire-and-forget reliable send. Must NOT be awaited from process_message:
+    # awaiting would block handle_client's read loop and prevent it from ever
+    # consuming the peer's ACK -> deadlock.
+    task = asyncio.create_task(session.reliable.send_reliable(msg))
+    session.pending_sends.add(task)
+
+    def _done(t: asyncio.Task[None]) -> None:
+        session.pending_sends.discard(t)
+        if t.cancelled():
+            return
+        exc = t.exception()
+        if exc is None:
+            return
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, asyncio.CancelledError)):
+            return
+        logging.warning(
+            "Background reliable send failed (type=%s): %r",
+            msg.get("type"),
+            exc,
+        )
+
+    task.add_done_callback(_done)
+    return task
 
 
 async def send_error(
@@ -168,7 +195,7 @@ async def process_message(
 
         session.created_poll_id = poll_id
         resp = build_message("POLL_CREATE_RESPONSE", {"poll_id": poll_id})
-        await session.reliable.send_reliable(resp)
+        _schedule_reliable_send(session, resp)
         logging.info("Poll %s created from %s", poll_id, peername)
 
     elif mtype == "POLL_JOIN_REQUEST":
@@ -204,7 +231,7 @@ async def process_message(
                 "choices": choices_out or [],
             },
         )
-        await session.reliable.send_reliable(data_msg)
+        _schedule_reliable_send(session, data_msg)
         logging.info("Client %s joined poll %s", peername, poll_id)
 
     elif mtype == "POLL_RESPONSE":
@@ -246,7 +273,7 @@ async def process_message(
             "POLL_RESPONSE",
             {"poll_id": poll_id, "choice": choice},
         )
-        asyncio.create_task(creator_session.reliable.send_reliable(forward))
+        _schedule_reliable_send(creator_session, forward)
         logging.info("Vote %s for poll %s from %s", choice, poll_id, peername)
 
     elif mtype == "POLL_CLOSE":
@@ -292,7 +319,7 @@ async def process_message(
 
         results_msg = build_message("POLL_RESULTS", results_payload)
         for target in unique_targets:
-            asyncio.create_task(target.reliable.send_reliable(results_msg))
+            _schedule_reliable_send(target, results_msg)
         logging.info("Poll %s closed, results broadcast", poll_id)
 
     else:
@@ -363,6 +390,10 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
     except Exception:
         logging.exception("Error handling client %s", peername)
     finally:
+        for t in list(session.pending_sends):
+            t.cancel()
+        session.pending_sends.clear()
+
         async with polls_lock:
             to_remove: list[str] = []
             for pid, poll in list(polls.items()):
