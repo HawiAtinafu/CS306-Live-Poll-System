@@ -1,0 +1,368 @@
+Polling Protocol Specification (PPS/1.0) 
+
+1. High-Level Description 
+
+The Polling Protocol Specification (PPS/1.0) defines a client-server protocol for creating, distributing, and responding to polls. 
+
+A user (the poll creator) creates a poll consisting of a question and a set of answer choices. The system generates a unique poll identifier (Poll ID), which other users (participants) use to join the poll and submit a vote. The server acts as a message relay and does not persistently store poll state or enforce voting constraints. 
+
+This protocol is intended for lightweight, real-time polling applications where reliability of message delivery is more important than latency. All users are anonymous, and enforcement of voting rules (e.g., one vote per user) is performed client-side. 
+
+ 
+
+2. Transport and Connection Model 
+
+2.1 Transport Choice 
+
+All PPS/1.0 communication MUST occur over TCP. 
+
+TCP is chosen because: 
+
+Poll creation and voting MUST be reliably delivered.  
+
+Lost messages (e.g., votes) are unacceptable.  
+
+Ordering guarantees simplify implementation.  
+
+UDP MUST NOT be used. 
+
+ 
+
+2.2 Connection Model 
+
+Clients MUST establish a single persistent TCP connection to the server.  
+
+All protocol messages are sent over this connection.  
+
+The connection SHOULD remain open for the duration of the session.  
+
+ 
+
+3. Port Usage 
+
+The PPS/1.0 server listens on: 
+
+TCP Port: 5055 
+
+Clients MUST connect to this port unless otherwise configured. 
+
+ 
+
+4. Message Format 
+
+4.1 General Structure 
+
+All messages MUST be JSON objects encoded in UTF-8 and delimited by \n. 
+
+Each message MUST follow this structure: 
+
+{ 
+ "type": "MESSAGE_TYPE", 
+ "message_id": "string", 
+ "timestamp": 1710000000, 
+ "payload": { } 
+} 
+
+Field Definitions: 
+
+type: Message type identifier (string)  
+
+message_id: Unique identifier for the message (string)  
+
+timestamp: UNIX timestamp in seconds (integer)  
+
+payload: Message-specific data (object)  
+
+ 
+
+4.2 Acknowledgment 
+
+All messages (except ACK) MUST be acknowledged. 
+
+ACK format: 
+
+{ 
+ "type": "ACK", 
+ "message_id": "string", 
+ "timestamp": 1710000000, 
+ "payload": { 
+   "acknowledged_id": "original_message_id" 
+ } 
+} 
+
+ACK messages MUST NOT be acknowledged.  
+
+If no ACK is received within 30 seconds, the sender MUST retransmit the message.  
+
+ 
+
+4.3 Error Messages 
+
+Errors use the following format: 
+
+{ 
+ "type": "ERROR", 
+ "message_id": "string", 
+ "timestamp": 1710000000, 
+ "payload": { 
+   "code": "ERROR_CODE", 
+   "message": "Human-readable description" 
+ } 
+} 
+
+ 
+
+5. Message Catalog 
+
+ 
+
+5.1 POLL_CREATE 
+
+Purpose: Create a new poll 
+Direction: Client → Server 
+Transport: TCP 
+
+Payload: 
+
+{ 
+ "question": "string", 
+ "choices": ["string", "string", "..."] 
+} 
+
+Behavior: 
+
+Server MUST generate a Poll ID (uppercase alphanumeric).  
+
+Server MUST respond with POLL_CREATE_RESPONSE.  
+
+ 
+
+5.2 POLL_CREATE_RESPONSE 
+
+Purpose: Confirm poll creation 
+Direction: Server → Client 
+Transport: TCP 
+
+Payload: 
+
+{ 
+ "poll_id": "ABC123" 
+} 
+
+ 
+
+5.3 POLL_JOIN_REQUEST 
+
+Purpose: Request poll data 
+Direction: Client → Server 
+Transport: TCP 
+
+Payload: 
+
+{ 
+ "poll_id": "ABC123" 
+} 
+
+ 
+
+5.4 POLL_DATA 
+
+Purpose: Send poll details to participant 
+Direction: Server → Client 
+Transport: TCP 
+
+Payload: 
+
+{ 
+ "poll_id": "ABC123", 
+ "question": "string", 
+ "choices": ["Pizza", "Burgers", "Pasta", "Sushi"] 
+} 
+
+ 
+
+5.5 POLL_RESPONSE 
+
+Purpose: Submit a vote 
+Direction: Client → Server 
+Transport: TCP 
+
+Payload: 
+
+{ 
+ "poll_id": "ABC123", 
+ "choice": "Pizza" 
+} 
+
+Behavior: 
+
+Server MUST forward this message to the poll creator.  
+
+Duplicate or late votes MAY be ignored.  
+
+ 
+
+5.6 POLL_CLOSE 
+
+Purpose: Close a poll 
+Direction: Client → Server 
+Transport: TCP 
+
+Payload: 
+
+{ 
+ "poll_id": "ABC123" 
+} 
+
+Behavior: 
+
+Server MUST stop forwarding new responses after closure.  
+
+ 
+
+5.7 POLL_RESULTS  
+
+Purpose: Distribute final poll results 
+Direction: Server → All Clients (creator + participants) 
+
+{ 
+ "poll_id": "ABC123", 
+ "results": { 
+   "Pizza": 5, 
+   "Burgers": 3, 
+   "Pasta": 2, 
+   "Sushi": 4 
+ } 
+} 
+
+Server MUST send this message to:  
+
+The poll creator  
+
+All clients who joined the poll  
+
+Clients SHOULD transition to POLL_CLOSED upon receipt. 
+
+ 
+
+6. State Transitions 
+
+6.1 States 
+
+CONNECTED (initial state)  
+
+CREATING_POLL  
+
+WAITING_FOR_VOTES  
+
+VOTING  
+
+VOTE_SUBMITTED  
+
+POLL_CLOSED  
+
+ 
+
+6.2 State Machine 
+
+Creator Flow: 
+
+CONNECTED → CREATING_POLL → WAITING_FOR_VOTES → POLL_CLOSED 
+
+Participant Flow: 
+
+CONNECTED → VOTING → VOTE_SUBMITTED → POLL_CLOSED 
+
+ 
+
+6.3 Transition Rules 
+
+Sending POLL_CREATE transitions to CREATING_POLL  
+
+Receiving POLL_CREATE_RESPONSE transitions to WAITING_FOR_VOTES  
+
+Sending POLL_JOIN_REQUEST transitions to VOTING  
+
+Sending POLL_RESPONSE transitions to VOTE_SUBMITTED  
+
+Receiving POLL_CLOSE transitions to POLL_CLOSED  
+
+Clients in VOTE_SUBMITTED MUST NOT send additional votes. 
+
+ 
+
+7. Error Handling 
+
+7.1 Protocol Errors 
+
+Upon receiving malformed messages: 
+
+Server MUST NOT crash.  
+
+Server SHOULD respond with ERROR.  
+
+Server MAY close the client connection.  
+
+ 
+
+7.2 Network Errors (Client Requirements) 
+
+Clients MUST handle: 
+
+Connection refused → report and retry or exit  
+
+Connection timeout → enforce timeouts (e.g., 30 seconds)  
+
+Connection reset → reconnect or exit cleanly  
+
+Empty read (b'') → treat as clean disconnect  
+
+Clients MUST NOT hang indefinitely. 
+
+ 
+
+7.3 Server Robustness 
+
+Server MUST continue operating after client failures.  
+
+One client MUST NOT impact others.  
+
+Malformed input MUST NOT terminate the server.  
+
+ 
+
+8. Reliability Mechanism 
+
+All non-ACK messages MUST be acknowledged.  
+
+Timeout: 30 seconds  
+
+On timeout, message MUST be retransmitted.  
+
+Duplicate messages SHOULD be safely ignored using message_id.  
+
+ 
+
+9. Security Consideration 
+
+9.1 Vote Spamming 
+
+A primary security concern in PPS/1.0 is vote spamming (Sybil attacks). Because users are anonymous and the server does not enforce identity or uniqueness constraints, a malicious actor can submit multiple votes to the same poll. This can be done by replaying messages, reconnecting, or automating vote submission. The protocol partially mitigates this through client-side enforcement (clients lock after voting and require acknowledgment), but this is not secure against adversarial clients. A robust solution would require server-side identity tracking, rate limiting, or cryptographic authentication, which are out of scope for this protocol. As such, PPS/1.0 implementations SHOULD NOT be used in environments requiring strong integrity guarantees. 
+
+9.2 Poll ID Guessing 
+
+Poll IDs are short, uppercase alphanumeric identifiers generated by the server. An attacker could attempt to guess valid Poll IDs and join active polls without authorization. This may allow unauthorized voting or observation of poll data. 
+
+The protocol partially mitigates this risk by: 
+
+Using randomly generated Poll IDs  
+
+Limiting poll lifetime (implicit, short-lived sessions)  
+
+However, PPS/1.0 does not include authentication or access control. Implementations requiring stronger security SHOULD use longer identifiers, introduce join tokens, or require authentication. 
+
+ 
+
+10. Summary 
+
+PPS/1.0 defines a reliable, TCP-based polling protocol using JSON messages with explicit acknowledgments. It prioritizes simplicity and reliability over security and scalability, making it suitable for educational and prototype systems. 
